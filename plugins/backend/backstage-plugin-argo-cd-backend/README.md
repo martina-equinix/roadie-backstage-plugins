@@ -233,6 +233,16 @@ argocd:
 
 The delete argo app and project endpoint has a feature to terminate the current operation on the application. There is a query parameter `terminateOperation` which when set to `true` will terminate the current application operation before proceeding to delete the application. This is helpful when the application is pending deletion due to a pending operation. Please see https://cd.apps.argoproj.io/swagger-ui#operation/ApplicationService_TerminateOperation for more information.
 
+### Syncing as the signed-in user
+
+`POST /argoInstance/:argoInstanceName/applications/:argoAppName/sync` (optional `?appNamespace=`) syncs an application with the Argo CD access token of the user making the request, so Argo CD RBAC applies to that user instead of the backend's credentials. The Backstage `Authorization` header is used for Backstage auth, so the user's Argo CD token is sent in its own header:
+
+```
+X-Argocd-Authorization: Bearer <argo-cd-access-token>
+```
+
+If the header is missing the route returns `401` and never falls back to the instance token. Argo CD's message is passed through, and its status is passed through for `2xx` and `4xx`, except that an Argo CD `401` (token rejected or expired) is returned as `403` with `reason: "token-rejected"` so it is not mistaken for a Backstage login failure, and anything else (`5xx`, redirects) is returned as `502`. An instance `url` that redirects (for example http to https) is reported as a failure, so configure the final URL. The older `POST /sync` route is unchanged and still uses the configured instance credentials.
+
 ## Permissions
 
 Setting permissions for the Argo CD user account can reduce the scope, but also reduce the functionality of the backend. If you choose to scope the permissions for read-only get actions will work such as the catalog plugin but creating, deleting, and re-syncing applications will not be available. The error handling has been designed to alert the users when the proper permissions are not in place.

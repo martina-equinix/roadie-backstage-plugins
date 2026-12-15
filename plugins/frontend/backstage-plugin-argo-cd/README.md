@@ -145,6 +145,61 @@ The Argo plugin will fetch the Argo CD instances an app is deployed to and use t
 
 Please visit the [Argo CD Backend Plugin](https://www.npmjs.com/package/@roadiehq/backstage-plugin-argo-cd-backend) for more information
 
+## Sync applications as the signed-in user (OAuth)
+
+The overview card can show a **Sync** action per application. It runs with the signed-in user's own Argo CD token instead of the backend's configured token, so Argo CD's RBAC decides who may sync and no policies need to be mirrored in Backstage.
+
+It is only shown for an instance when both of these are true:
+
+- the backend plugin is used to find instances (`argocd.appLocatorMethods`, see Option 2 above), and
+- your app registers an `argoCDAuthApiRef` implementation that returns a token for that instance.
+
+The plugin registers a default that returns no token, so nothing changes until you override it. The token is requested per instance, because instances can trust different identity providers. `supportsInstance` is required and the action stays hidden for any other instance, so a user's token is never sent to an Argo CD that trusts a different identity provider. For example, with an OIDC provider created through `OAuth2.create` (here called `argoOidcAuthApiRef`):
+
+```ts
+// packages/app/src/apis.ts
+import { argoCDAuthApiRef } from '@roadiehq/backstage-plugin-argo-cd';
+
+createApiFactory({
+  api: argoCDAuthApiRef,
+  deps: { oidcAuthApi: argoOidcAuthApiRef },
+  factory: ({ oidcAuthApi }) => ({
+    supportsInstance: instanceName => instanceName === 'argocd-oidc',
+    getToken: () => oidcAuthApi.getIdToken(),
+  }),
+}),
+```
+
+Argo CD must accept the token: its issuer must be the one in Argo CD's `oidc.config`, the audience must be Argo CD's client ID or listed in `allowedAudiences`, and the token must carry the claim (usually `groups`) that `argocd-rbac-cm` maps to roles allowed to `sync`. With the new frontend system, replace the plugin's `auth` API extension with one of your own:
+
+```ts
+import {
+  createFrontendModule,
+  ApiBlueprint,
+} from '@backstage/frontend-plugin-api';
+import { argoCDAuthApiRef } from '@roadiehq/backstage-plugin-argo-cd';
+
+export const argoCDAuthModule = createFrontendModule({
+  pluginId: 'argocd',
+  extensions: [
+    ApiBlueprint.make({
+      name: 'auth',
+      params: defineParams =>
+        defineParams({
+          api: argoCDAuthApiRef,
+          deps: { oidcAuthApi: argoOidcAuthApiRef },
+          factory: ({ oidcAuthApi }) => ({
+            supportsInstance: instanceName => instanceName === 'argocd-oidc',
+            getToken: () => oidcAuthApi.getIdToken(),
+          }),
+        }),
+    }),
+  ],
+});
+```
+
+If Argo CD is reached through a proxy or tunnel, the proxy must forward the caller's `Authorization` header unchanged for the sync request (and not replace it with a service token), otherwise the sync runs as the proxy's identity.
+
 ## Support for apps in any namespace beta feature
 
 If you want to use the "Applications in any namespace" beta [feature](https://argo-cd.readthedocs.io/en/stable/operator-manual/app-any-namespace/), you have to explicitly enable it in the configuration.

@@ -21,6 +21,7 @@ const mockUpdateArgoProjectAndApp = jest.fn();
 const mockGetArgoApplicationInfo = jest.fn();
 const mockTerminateArgoAppOperation = jest.fn();
 const mockResyncAppOnAllArgos = jest.fn();
+const mockSyncArgoAppAsUser = jest.fn();
 const ArgoService = {
   deleteApp: mockDeleteApp,
   deleteProject: mockDeleteProject,
@@ -34,6 +35,7 @@ const ArgoService = {
   getArgoApplicationInfo: mockGetArgoApplicationInfo,
   terminateArgoAppOperation: mockTerminateArgoAppOperation,
   resyncAppOnAllArgos: mockResyncAppOnAllArgos,
+  syncArgoAppAsUser: mockSyncArgoAppAsUser,
 };
 jest.mock('./timer.services');
 
@@ -412,6 +414,136 @@ describe('router', () => {
         ]),
       );
       expect(resp.status).toBe(200);
+    });
+  });
+
+  describe('POST /argoInstance/:argoInstanceName/applications/:argoAppName/sync', () => {
+    const url = '/argoInstance/argoInstance1/applications/application/sync';
+
+    beforeEach(() => {
+      mockSyncArgoAppAsUser.mockReset();
+      mockGetArgoToken.mockReset();
+      mockGetArgoInstanceArray.mockReturnValue([
+        { name: 'argoInstance1', url: 'https://argoInstance1.com' },
+      ]);
+    });
+
+    it('returns 401 without a user token and never uses the instance token', async () => {
+      const resp = await request(app).post(url);
+
+      expect(resp.status).toBe(401);
+      expect(mockSyncArgoAppAsUser).not.toHaveBeenCalled();
+      expect(mockGetArgoToken).not.toHaveBeenCalled();
+    });
+
+    it('returns 501 when the service cannot sync as a user', async () => {
+      const unsupportedApp = express().use(
+        await createRouter({
+          config,
+          logger,
+          argocdService: {
+            ...ArgoService,
+            syncArgoAppAsUser: undefined,
+          } as unknown as ArgoServiceApi,
+        }),
+      );
+      const resp = await request(unsupportedApp)
+        .post(url)
+        .set('x-argocd-authorization', 'Bearer userToken');
+
+      expect(resp.status).toBe(501);
+    });
+
+    it('returns 404 for an unknown instance', async () => {
+      const resp = await request(app)
+        .post('/argoInstance/unknown/applications/application/sync')
+        .set('x-argocd-authorization', 'Bearer userToken');
+
+      expect(resp.status).toBe(404);
+      expect(mockSyncArgoAppAsUser).not.toHaveBeenCalled();
+    });
+
+    it('syncs with the user token and namespace', async () => {
+      mockSyncArgoAppAsUser.mockResolvedValueOnce({
+        statusCode: 200,
+        status: 'Success',
+        message: 'Re-synced application on argoInstance1',
+      });
+
+      const resp = await request(app)
+        .post(`${url}?appNamespace=argocd`)
+        .set('x-argocd-authorization', 'Bearer userToken');
+
+      expect(resp.status).toBe(200);
+      expect(resp.body.status).toBe('Success');
+      expect(mockSyncArgoAppAsUser).toHaveBeenCalledWith({
+        argoInstance: {
+          name: 'argoInstance1',
+          url: 'https://argoInstance1.com',
+        },
+        appName: 'application',
+        appNamespace: 'argocd',
+        userToken: 'userToken',
+      });
+    });
+
+    it('forwards the Argo CD status when the user is not permitted', async () => {
+      mockSyncArgoAppAsUser.mockResolvedValueOnce({
+        statusCode: 403,
+        status: 'Failure',
+        message: 'permission denied',
+      });
+
+      const resp = await request(app)
+        .post(url)
+        .set('x-argocd-authorization', 'Bearer userToken');
+
+      expect(resp.status).toBe(403);
+      expect(resp.body.message).toBe('permission denied');
+    });
+
+    it.each([
+      [401, 403],
+      [404, 404],
+      [500, 502],
+      [502, 502],
+    ])(
+      'maps an Argo CD %i to a %i so it is not mistaken for a Backstage error',
+      async (upstream, expected) => {
+        mockSyncArgoAppAsUser.mockResolvedValueOnce({
+          statusCode: upstream,
+          status: 'Failure',
+          message: 'nope',
+        });
+
+        const resp = await request(app)
+          .post(url)
+          .set('x-argocd-authorization', 'Bearer userToken');
+
+        expect(resp.status).toBe(expected);
+        expect(resp.body.message).toBe('nope');
+        expect(resp.body.reason).toBe(
+          upstream === 401 ? 'token-rejected' : undefined,
+        );
+      },
+    );
+
+    it('rejects a repeated appNamespace instead of dropping it', async () => {
+      const resp = await request(app)
+        .post(`${url}?appNamespace=a&appNamespace=b`)
+        .set('x-argocd-authorization', 'Bearer userToken');
+
+      expect(resp.status).toBe(400);
+      expect(mockSyncArgoAppAsUser).not.toHaveBeenCalled();
+    });
+
+    it('rejects application names that would alter the request path', async () => {
+      const resp = await request(app)
+        .post('/argoInstance/argoInstance1/applications/%2E%2E/sync')
+        .set('x-argocd-authorization', 'Bearer userToken');
+
+      expect(resp.status).toBe(400);
+      expect(mockSyncArgoAppAsUser).not.toHaveBeenCalled();
     });
   });
 

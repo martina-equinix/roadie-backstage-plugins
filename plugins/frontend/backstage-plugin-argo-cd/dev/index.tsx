@@ -54,6 +54,14 @@ export class MockArgoCDApiClient implements ArgoCDApi {
     };
   }
 
+  canSync(_instanceName: string): boolean {
+    return false;
+  }
+
+  async syncApp(_options: any): Promise<any> {
+    return { status: 'Success', message: 'Synced' };
+  }
+
   async serviceLocatorUrl(options: { appName?: string }): Promise<any> {
     return [
       {

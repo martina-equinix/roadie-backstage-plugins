@@ -781,6 +781,96 @@ describe('ArgoCD service', () => {
     });
   });
 
+  describe('syncArgoAppAsUser', () => {
+    const argoInstance = {
+      name: 'argoInstance1',
+      url: 'https://argoinstance1.com',
+    };
+
+    it('syncs with the user token instead of the instance token', async () => {
+      fetchMock.mockResponseOnce('{}');
+
+      const resp = await argoService.syncArgoAppAsUser({
+        argoInstance,
+        appName: 'testApp',
+        appNamespace: 'argocd',
+        userToken: 'userToken',
+      });
+
+      expect(resp).toStrictEqual({
+        statusCode: 200,
+        status: 'Success',
+        message: 'Started sync of testApp on argoInstance1',
+      });
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://argoinstance1.com/api/v1/applications/testApp/sync?appNamespace=argocd',
+        expect.objectContaining({
+          method: 'POST',
+          headers: expect.objectContaining({
+            Authorization: 'Bearer userToken',
+          }),
+        }),
+      );
+    });
+
+    it('keeps the path of an instance url that points at a proxy such as a broker', async () => {
+      fetchMock.mockResponseOnce('{}');
+
+      await argoService.syncArgoAppAsUser({
+        argoInstance: {
+          name: 'argoInstance1',
+          url: 'https://broker.example.com/broker/some-broker-token',
+        },
+        appName: 'test app',
+        userToken: 'userToken',
+      });
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://broker.example.com/broker/some-broker-token/api/v1/applications/test%20app/sync',
+        expect.anything(),
+      );
+    });
+
+    it('reports a redirect, for example to an SSO login page, as a failure', async () => {
+      fetchMock.mockResponseOnce('', {
+        status: 302,
+        headers: { Location: 'https://sso.example.com/login' },
+      });
+
+      const resp = await argoService.syncArgoAppAsUser({
+        argoInstance,
+        appName: 'testApp',
+        userToken: 'userToken',
+      });
+
+      expect(resp.status).toBe('Failure');
+      expect(resp.statusCode).toBe(502);
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ redirect: 'manual' }),
+      );
+    });
+
+    it('passes through the status and message when Argo CD denies the user', async () => {
+      fetchMock.mockResponseOnce(
+        JSON.stringify({ message: 'permission denied' }),
+        { status: 403 },
+      );
+
+      const resp = await argoService.syncArgoAppAsUser({
+        argoInstance,
+        appName: 'testApp',
+        userToken: 'userToken',
+      });
+
+      expect(resp).toStrictEqual({
+        statusCode: 403,
+        status: 'Failure',
+        message: 'Failed to sync testApp on argoInstance1: permission denied',
+      });
+    });
+  });
+
   describe('syncArgoApp', () => {
     it('should sync app', async () => {
       fetchMock.mockResponseOnce('');

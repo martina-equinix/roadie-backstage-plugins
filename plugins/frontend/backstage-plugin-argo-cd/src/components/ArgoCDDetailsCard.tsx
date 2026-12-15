@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { ReactNode, useEffect, useState } from 'react';
+import { ReactNode, useEffect, useRef, useState } from 'react';
 import {
   Box,
   LinearProgress,
@@ -35,11 +35,19 @@ import {
   Table,
   TableColumn,
 } from '@backstage/core-components';
-import { configApiRef, useApi } from '@backstage/core-plugin-api';
+import {
+  alertApiRef,
+  configApiRef,
+  errorApiRef,
+  useApi,
+  useApiHolder,
+} from '@backstage/core-plugin-api';
+import { argoCDApiRef } from '../api';
 import { isArgocdAvailable } from '../conditions';
 import { ArgoCDAppDetails, ArgoCDAppList } from '../types';
 import { useAppDetails } from './useAppDetails';
 import SyncIcon from '@material-ui/icons/Sync';
+import PlayCircleOutlineIcon from '@material-ui/icons/PlayCircleOutline';
 import {
   MissingAnnotationEmptyState,
   useEntity,
@@ -172,6 +180,8 @@ const OverviewComponent = ({
   retry,
 }: OverviewComponentProps) => {
   const configApi = useApi(configApiRef);
+  const argoCDApi = useApi(argoCDApiRef);
+  const apiHolder = useApiHolder();
   const baseUrl = configApi.getOptionalString('argocd.baseUrl');
   const supportsMultipleArgoInstances: boolean = Boolean(
     configApi.getOptionalConfigArray('argocd.appLocatorMethods')?.length,
@@ -193,6 +203,47 @@ const OverviewComponent = ({
       );
     }
     return baseUrl;
+  };
+
+  const [syncing, setSyncing] = useState<Set<string>>(new Set());
+  const inFlight = useRef(new Set<string>());
+  const rowKey = (row: any) =>
+    `${row.metadata?.instance?.name}/${row.metadata?.namespace}/${row.metadata?.name}`;
+
+  const syncApp = async (row: any) => {
+    const key = rowKey(row);
+    if (!argoCDApi.syncApp || inFlight.current.has(key)) {
+      return;
+    }
+    const alertApi = apiHolder.get(alertApiRef);
+    inFlight.current.add(key);
+    setSyncing(current => new Set(current).add(key));
+    try {
+      const result = await argoCDApi.syncApp({
+        instanceName: row.metadata.instance.name,
+        appName: row.metadata.name,
+        appNamespace: row.metadata.namespace,
+      });
+      alertApi?.post({
+        message: result.message,
+        severity: 'success',
+        display: 'transient',
+      });
+      retry();
+    } catch (e: any) {
+      if (alertApi) {
+        alertApi.post({ message: e.message, severity: 'error' });
+      } else {
+        apiHolder.get(errorApiRef)?.post(e);
+      }
+    } finally {
+      inFlight.current.delete(key);
+      setSyncing(current => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    }
   };
 
   const columns: TableColumn[] = [
@@ -277,6 +328,15 @@ const OverviewComponent = ({
           isFreeAction: true,
           onClick: () => retry(),
         },
+        (row: any) => ({
+          icon: () => <PlayCircleOutlineIcon />,
+          tooltip: 'Sync',
+          hidden:
+            !row.metadata?.instance?.name ||
+            !argoCDApi.canSync?.(row.metadata.instance.name),
+          disabled: syncing.has(rowKey(row)),
+          onClick: () => syncApp(row),
+        }),
       ]}
     />
   );

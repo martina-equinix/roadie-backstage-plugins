@@ -14,6 +14,21 @@ export type Response = {
   status: string;
   message: string;
 };
+const ARGO_USER_TOKEN_HEADER = 'x-argocd-authorization';
+const VALID_APP_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+const toResponseStatus = (upstreamStatus: number): number => {
+  if (upstreamStatus === 401) return 403;
+  if (upstreamStatus >= 400 && upstreamStatus < 500) return upstreamStatus;
+  return upstreamStatus >= 200 && upstreamStatus < 300 ? upstreamStatus : 502;
+};
+
+const getArgoUserToken = (request: express.Request): string | undefined => {
+  const header = request.header(ARGO_USER_TOKEN_HEADER);
+  const match = header?.match(/^Bearer\s+(.+)$/i);
+  return match?.[1];
+};
+
 export function createRouter({
   logger,
   argocdService,
@@ -354,6 +369,77 @@ export function createRouter({
       });
     }
   });
+  router.post(
+    '/argoInstance/:argoInstanceName/applications/:argoAppName/sync',
+    async (request, response) => {
+      const { argoInstanceName, argoAppName } = request.params;
+      const namespaceParam = request.query.appNamespace;
+      if (namespaceParam !== undefined && typeof namespaceParam !== 'string') {
+        return response.status(400).send({
+          status: 'Failure',
+          message: 'appNamespace must be a single string',
+        });
+      }
+      const appNamespace = namespaceParam || undefined;
+      if (!VALID_APP_NAME.test(argoAppName)) {
+        return response.status(400).send({
+          status: 'Failure',
+          message: `Invalid application name ${argoAppName}`,
+        });
+      }
+
+      if (!argocdService.syncArgoAppAsUser) {
+        return response.status(501).send({
+          status: 'Failure',
+          message:
+            'Syncing as the requesting user is not supported by this service',
+        });
+      }
+
+      const userToken = getArgoUserToken(request);
+      if (!userToken) {
+        return response.status(401).send({
+          status: 'Failure',
+          message: `Missing Argo CD user token, send it as "Bearer <token>" in the ${ARGO_USER_TOKEN_HEADER} header.`,
+        });
+      }
+
+      const argoInstance = getArgoConfigByInstanceName({
+        argoInstanceName,
+        argoConfigs: argocdService.getArgoInstanceArray(),
+      });
+      if (!argoInstance) {
+        return response.status(404).send({
+          status: 'Failure',
+          message: `Cannot find argo instance ${argoInstanceName}`,
+        });
+      }
+
+      try {
+        logger.info(
+          `Syncing ${argoAppName} on argo instance ${argoInstanceName} with the requesting user's token`,
+        );
+        const syncResp = await argocdService.syncArgoAppAsUser({
+          argoInstance,
+          appName: argoAppName,
+          appNamespace,
+          userToken,
+        });
+        return response.status(toResponseStatus(syncResp.statusCode)).send({
+          status: syncResp.status,
+          message: syncResp.message,
+          ...(syncResp.statusCode === 401 && { reason: 'token-rejected' }),
+        });
+      } catch (e: any) {
+        logger.error(e);
+        return response.status(500).send({
+          status: 'Failure',
+          message: e.message || `Failed to sync your app, ${argoAppName}.`,
+        });
+      }
+    },
+  );
+
   router.delete(
     '/argoInstance/:argoInstanceName/applications/:argoAppName',
     async (request, response) => {

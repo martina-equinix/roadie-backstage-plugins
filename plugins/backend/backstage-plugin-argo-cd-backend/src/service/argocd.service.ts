@@ -11,7 +11,9 @@ import {
   DeleteProjectProps,
   InstanceConfig,
   ResyncProps,
+  SyncArgoApplicationAsUserProps,
   SyncArgoApplicationProps,
+  SyncAsUserResponse,
   SyncResponse,
   findArgoAppResp,
   DeleteApplicationAndProjectProps,
@@ -41,6 +43,16 @@ import { buildArgoUrl } from '../utils/urlHelpers';
 const APP_NAMESPACE_QUERY_PARAM = 'appNamespace';
 const DEFAULT_PASSWORD = 'argocdPassword';
 const DEFAULT_USERNAME = 'argocdUsername';
+const SYNC_REQUEST_BODY = {
+  prune: false,
+  dryRun: false,
+  strategy: {
+    hook: {
+      force: true,
+    },
+  },
+  resources: null,
+};
 
 export class ArgoService implements ArgoServiceApi {
   instanceConfigs: InstanceConfig[];
@@ -642,20 +654,9 @@ export class ArgoService implements ArgoServiceApi {
     argoToken,
     appName,
   }: SyncArgoApplicationProps): Promise<SyncResponse> {
-    const data = {
-      prune: false,
-      dryRun: false,
-      strategy: {
-        hook: {
-          force: true,
-        },
-      },
-      resources: null,
-    };
-
     const options: RequestInit = {
       method: 'POST',
-      body: JSON.stringify(data),
+      body: JSON.stringify(SYNC_REQUEST_BODY),
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${argoToken}`,
@@ -674,6 +675,59 @@ export class ArgoService implements ArgoServiceApi {
     return {
       message: `Failed to resync ${appName} on ${argoInstance.name}`,
       status: 'Failure',
+    };
+  }
+
+  async syncArgoAppAsUser({
+    argoInstance,
+    appName,
+    appNamespace,
+    userToken,
+  }: SyncArgoApplicationAsUserProps): Promise<SyncAsUserResponse> {
+    const query = appNamespace
+      ? `?appNamespace=${encodeURIComponent(appNamespace)}`
+      : '';
+    const resp = await fetch(
+      buildArgoUrl(
+        argoInstance.url,
+        `/api/v1/applications/${encodeURIComponent(appName)}/sync${query}`,
+      ),
+      {
+        method: 'POST',
+        body: JSON.stringify(SYNC_REQUEST_BODY),
+        redirect: 'manual',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${userToken}`,
+        },
+      },
+    );
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.text().catch(() => undefined);
+      return {
+        statusCode: 502,
+        status: 'Failure',
+        message: `Failed to sync ${appName} on ${
+          argoInstance.name
+        }: unexpected redirect (${resp.status}) to ${
+          resp.headers.get('location') ?? 'an unknown location'
+        }, the instance url must be the final one`,
+      };
+    }
+    if (resp.ok) {
+      return {
+        statusCode: resp.status,
+        status: 'Success',
+        message: `Started sync of ${appName} on ${argoInstance.name}`,
+      };
+    }
+    const body = await resp.json().catch(() => undefined);
+    return {
+      statusCode: resp.status,
+      status: 'Failure',
+      message: `Failed to sync ${appName} on ${argoInstance.name}: ${
+        body?.message ?? resp.statusText
+      }`,
     };
   }
 

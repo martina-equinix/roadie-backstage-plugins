@@ -4,7 +4,7 @@ import {
   entityArgoCDOverviewCard,
   entityArgoCDHistoryCard,
 } from './entityCards';
-import { argoCDApiExtension } from './apis';
+import { argoCDApiExtension, argoCDAuthApiExtension } from './apis';
 
 import { entityContentRouteRef } from '../plugin';
 import { argoCdPage } from './pages';
@@ -19,6 +19,7 @@ export default createFrontendPlugin({
     entityArgoCDOverviewCard,
     entityArgoCDHistoryCard,
     argoCDApiExtension,
+    argoCDAuthApiExtension,
   ],
   routes: convertLegacyRouteRefs({ argocd: entityContentRouteRef }),
 });

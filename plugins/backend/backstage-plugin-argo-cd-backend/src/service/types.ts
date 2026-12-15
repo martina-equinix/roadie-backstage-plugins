@@ -126,6 +126,17 @@ export interface SyncArgoApplicationProps {
   appName: string;
 }
 
+export interface SyncArgoApplicationAsUserProps {
+  argoInstance: InstanceConfig;
+  appName: string;
+  appNamespace?: string;
+  userToken: string;
+}
+
+export type SyncAsUserResponse = SyncResponse & {
+  statusCode: number;
+};
+
 export interface ResyncProps {
   appSelector: string;
   terminateOperation?: boolean;
@@ -157,6 +168,9 @@ export interface ArgoServiceApi {
     props: DeleteApplicationAndProjectProps,
   ) => Promise<DeleteApplicationAndProjectResponse>;
   syncArgoApp: (props: SyncArgoApplicationProps) => Promise<SyncResponse>;
+  syncArgoAppAsUser?: (
+    props: SyncArgoApplicationAsUserProps,
+  ) => Promise<SyncAsUserResponse>;
   resyncAppOnAllArgos: (props: {
     appSelector: string;
     terminateOperation: boolean;

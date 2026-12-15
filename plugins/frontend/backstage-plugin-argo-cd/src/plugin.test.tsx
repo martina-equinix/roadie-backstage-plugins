@@ -19,13 +19,14 @@ import {
   AnyApiRef,
   configApiRef,
   errorApiRef,
+  alertApiRef,
 } from '@backstage/core-plugin-api';
 import { UrlPatternDiscovery, ConfigReader } from '@backstage/core-app-api';
 
-import { fireEvent, render } from '@testing-library/react';
+import { fireEvent, render, waitFor } from '@testing-library/react';
 import { rest } from 'msw';
 import { setupServer } from 'msw/node';
-import { ArgoCDApiClient, argoCDApiRef } from './api';
+import { ArgoCDApiClient, argoCDApiRef, argoCDAuthApiRef } from './api';
 import { argocdPlugin } from './plugin';
 import { ArgoCDDetailsCard } from './components/ArgoCDDetailsCard';
 import { mockApis, TestApiProvider } from '@backstage/test-utils';
@@ -1176,6 +1177,232 @@ describe('argo-cd', () => {
       ).toBeInTheDocument();
       expect(rendered.queryByText('argoInstance1')).toBeNull();
       expect(rendered.queryByText('argoInstance2')).toBeNull();
+    });
+  });
+  describe('widget - sync as user', () => {
+    const alertApiMock = { post: jest.fn(), alert$: jest.fn() };
+    const syncUrl =
+      'https://testbackend.com/api/argocd/argoInstance/argoInstance1/applications/guestbook/sync';
+
+    const buildApis = (authApi?: {
+      getToken: (options: {
+        instanceName: string;
+      }) => Promise<string | undefined>;
+      supportsInstance: (instanceName: string) => boolean;
+    }): [AnyApiRef, Partial<unknown>][] => [
+      ...apisScan.filter(([ref]) => ref.id !== argoCDApiRef.id),
+      [alertApiRef, alertApiMock],
+      [
+        argoCDApiRef,
+        new ArgoCDApiClient({
+          discoveryApi,
+          identityApi: getIdentityApiStub,
+          backendBaseUrl: 'https://testbackend.com',
+          searchInstances: true,
+          useNamespacedApps: false,
+          authApi,
+        }),
+      ],
+      ...(authApi
+        ? [[argoCDAuthApiRef, authApi] as [AnyApiRef, Partial<unknown>]]
+        : []),
+    ];
+
+    const useScanHandlers = () => {
+      worker.use(
+        rest.get(
+          'https://testbackend.com/api/argocd/find/name/guestbook',
+          (_, res, ctx) =>
+            res(
+              ctx.json([
+                {
+                  name: 'argoInstance1',
+                  url: 'https://argocd-argoInstance1.com',
+                },
+              ]),
+            ),
+        ),
+        rest.get(
+          'https://testbackend.com/api/argocd/argoInstance/argoInstance1/applications/name/guestbook',
+          (_, res, ctx) => res(ctx.json(getResponseStubScanning)),
+        ),
+        rest.get(
+          'https://testbackend.com/api/argocd/argoInstance/argoInstance1/applications/name/guestbook/revisions/*',
+          (_, res, ctx) =>
+            res(
+              ctx.json({
+                author: 'a',
+                date: '2023-03-20T18:44:10Z',
+                message: 'm',
+              }),
+            ),
+        ),
+      );
+    };
+
+    beforeEach(() => alertApiMock.post.mockReset());
+
+    it('sends the user token and the Backstage token to the backend', async () => {
+      useScanHandlers();
+      const headers: Record<string, string | null> = {};
+      worker.use(
+        rest.post(syncUrl, (req, res, ctx) => {
+          headers.argo = req.headers.get('x-argocd-authorization');
+          headers.backstage = req.headers.get('authorization');
+          return res(
+            ctx.json({ status: 'Success', message: 'Re-synced guestbook' }),
+          );
+        }),
+      );
+
+      const getToken = jest.fn(async () => 'user-argo-token');
+      const rendered = render(
+        <TestApiProvider
+          apis={buildApis({ getToken, supportsInstance: () => true })}
+        >
+          <EntityProvider entity={getEntityStub}>
+            <ArgoCDDetailsCard />
+          </EntityProvider>
+        </TestApiProvider>,
+      );
+      fireEvent.click(await rendered.findByTitle('Sync'));
+
+      await waitFor(() =>
+        expect(alertApiMock.post).toHaveBeenCalledWith(
+          expect.objectContaining({
+            message: 'Re-synced guestbook',
+            severity: 'success',
+          }),
+        ),
+      );
+      expect(getToken).toHaveBeenCalledWith({ instanceName: 'argoInstance1' });
+      expect(headers.argo).toBe('Bearer user-argo-token');
+      expect(headers.backstage).toBe('Bearer fake-id-token');
+    });
+
+    it('hides the sync action for instances the auth API does not support', async () => {
+      useScanHandlers();
+      const rendered = render(
+        <TestApiProvider
+          apis={buildApis({
+            getToken: async () => 'user-argo-token',
+            supportsInstance: name => name === 'some-other-instance',
+          })}
+        >
+          <EntityProvider entity={getEntityStub}>
+            <ArgoCDDetailsCard />
+          </EntityProvider>
+        </TestApiProvider>,
+      );
+      expect(await rendered.findByText('guestbook')).toBeInTheDocument();
+      expect(rendered.queryByTitle('Sync')).toBeNull();
+    });
+
+    it('shows an error when the auth API has no token for the user', async () => {
+      useScanHandlers();
+      const rendered = render(
+        <TestApiProvider
+          apis={buildApis({
+            getToken: async () => undefined,
+            supportsInstance: () => true,
+          })}
+        >
+          <EntityProvider entity={getEntityStub}>
+            <ArgoCDDetailsCard />
+          </EntityProvider>
+        </TestApiProvider>,
+      );
+      fireEvent.click(await rendered.findByTitle('Sync'));
+
+      await waitFor(() =>
+        expect(alertApiMock.post).toHaveBeenCalledWith({
+          message:
+            'No Argo CD token available for the current user on argoInstance1',
+          severity: 'error',
+        }),
+      );
+    });
+
+    it('shows the Argo CD error when the user lacks permission', async () => {
+      useScanHandlers();
+      worker.use(
+        rest.post(syncUrl, (_, res, ctx) =>
+          res(
+            ctx.status(403),
+            ctx.json({ status: 'Failure', message: 'permission denied' }),
+          ),
+        ),
+      );
+
+      const rendered = render(
+        <TestApiProvider
+          apis={buildApis({
+            getToken: async () => 'user-argo-token',
+            supportsInstance: () => true,
+          })}
+        >
+          <EntityProvider entity={getEntityStub}>
+            <ArgoCDDetailsCard />
+          </EntityProvider>
+        </TestApiProvider>,
+      );
+      fireEvent.click(await rendered.findByTitle('Sync'));
+
+      await waitFor(() =>
+        expect(alertApiMock.post).toHaveBeenCalledWith({
+          message: 'permission denied',
+          severity: 'error',
+        }),
+      );
+    });
+
+    it('hides the sync action when no auth API is configured', async () => {
+      useScanHandlers();
+      const rendered = render(
+        <TestApiProvider apis={buildApis()}>
+          <EntityProvider entity={getEntityStub}>
+            <ArgoCDDetailsCard />
+          </EntityProvider>
+        </TestApiProvider>,
+      );
+      expect(await rendered.findByText('guestbook')).toBeInTheDocument();
+      expect(rendered.queryByTitle('Sync')).toBeNull();
+    });
+
+    it('hides the sync action when the backend is not used to find instances', async () => {
+      worker.use(
+        rest.get('*', (_, res, ctx) => res(ctx.json(getResponseStub))),
+      );
+      const rendered = render(
+        <TestApiProvider
+          apis={[
+            [configApiRef, new ConfigReader({})],
+            [errorApiRef, errorApiMock],
+            [translationApiRef, mockApis.translation()],
+            [alertApiRef, alertApiMock],
+            [
+              argoCDApiRef,
+              new ArgoCDApiClient({
+                discoveryApi,
+                identityApi: getIdentityApiStub,
+                backendBaseUrl: 'https://testbackend.com',
+                searchInstances: false,
+                useNamespacedApps: false,
+                authApi: {
+                  getToken: async () => 'user-argo-token',
+                  supportsInstance: () => true,
+                },
+              }),
+            ],
+          ]}
+        >
+          <EntityProvider entity={getEntityStub}>
+            <ArgoCDDetailsCard />
+          </EntityProvider>
+        </TestApiProvider>,
+      );
+      expect(await rendered.findByText('guestbook')).toBeInTheDocument();
+      expect(rendered.queryByTitle('Sync')).toBeNull();
     });
   });
 });

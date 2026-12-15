@@ -20,6 +20,25 @@ import {
 } from 'io-ts-promise';
 import reporter from 'io-ts-reporters';
 
+export interface ArgoCDAuthApi {
+  getToken(options: { instanceName: string }): Promise<string | undefined>;
+  supportsInstance(instanceName: string): boolean;
+}
+
+export const argoCDAuthApiRef = createApiRef<ArgoCDAuthApi>({
+  id: 'plugin.argocd.auth',
+});
+
+export const noopArgoCDAuthApi: ArgoCDAuthApi = {
+  getToken: async () => undefined,
+  supportsInstance: () => false,
+};
+
+export type SyncAppResult = {
+  status: 'Success' | 'Failure';
+  message: string;
+};
+
 export interface ArgoCDApi {
   listApps(options: {
     url: string;
@@ -51,6 +70,12 @@ export interface ArgoCDApi {
     appSelector?: string;
     appNamespace?: string;
   }): Promise<ArgoCDServiceList | Error>;
+  canSync?(instanceName: string): boolean;
+  syncApp?(options: {
+    instanceName: string;
+    appName: string;
+    appNamespace?: string;
+  }): Promise<SyncAppResult>;
 }
 
 export const argoCDApiRef = createApiRef<ArgoCDApi>({
@@ -62,6 +87,7 @@ export type Options = {
   backendBaseUrl: string;
   searchInstances: boolean;
   identityApi: IdentityApi;
+  authApi?: ArgoCDAuthApi;
   proxyPath?: string;
   useNamespacedApps: boolean;
 };
@@ -73,6 +99,7 @@ export class ArgoCDApiClient implements ArgoCDApi {
   private readonly backendBaseUrl: string;
   private readonly searchInstances: boolean;
   private readonly identityApi: IdentityApi;
+  private readonly authApi: ArgoCDAuthApi;
   private readonly useNamespacedApps: boolean;
 
   constructor(options: Options) {
@@ -80,6 +107,7 @@ export class ArgoCDApiClient implements ArgoCDApi {
     this.backendBaseUrl = options.backendBaseUrl;
     this.searchInstances = options.searchInstances;
     this.identityApi = options.identityApi;
+    this.authApi = options.authApi ?? noopArgoCDAuthApi;
     this.useNamespacedApps = options.useNamespacedApps;
   }
 
@@ -265,5 +293,53 @@ export class ArgoCDApiClient implements ArgoCDApi {
     return this.fetchDecode(url, argoCDServiceList).catch(_ => {
       throw new Error('Cannot get argo location(s) for service');
     });
+  }
+
+  canSync(instanceName: string) {
+    return this.searchInstances && this.authApi.supportsInstance(instanceName);
+  }
+
+  async syncApp(options: {
+    instanceName: string;
+    appName: string;
+    appNamespace?: string;
+  }): Promise<SyncAppResult> {
+    const argoToken = await this.authApi.getToken({
+      instanceName: options.instanceName,
+    });
+    if (!argoToken) {
+      throw new Error(
+        `No Argo CD token available for the current user on ${options.instanceName}`,
+      );
+    }
+    const { token } = await this.identityApi.getCredentials();
+    const baseUrl = await this.getBaseUrl();
+    const query = this.getQueryParams({ appNamespace: options.appNamespace });
+    const response = await fetch(
+      `${baseUrl}/argoInstance/${encodeURIComponent(
+        options.instanceName,
+      )}/applications/${encodeURIComponent(options.appName)}/sync${query}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          'X-Argocd-Authorization': `Bearer ${argoToken}`,
+        },
+      },
+    );
+    const body = await response.json().catch(() => undefined);
+    if (!response.ok) {
+      throw new Error(
+        body?.message ??
+          `failed to sync ${options.appName}, status ${response.status}: ${response.statusText}`,
+      );
+    }
+    return body?.message
+      ? body
+      : {
+          status: 'Success',
+          message: `Started sync of ${options.appName} on ${options.instanceName}`,
+        };
   }
 }
